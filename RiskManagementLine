@@ -1,0 +1,448 @@
+//+-------------------------------------------------------------------+
+//|                Expert Virtual PnL Calculator - SERI 1             |
+//|                     Copyright 2026, Tegar Kusuma                  |
+//+-------------------------------------------------------------------+
+#property strict
+
+enum ENUM_TEXT_POS {
+   TEXT_POS_RIGHT = 0, 
+   TEXT_POS_LEFT  = 1  
+  };
+
+// --- INPUT PARAMETERS : User Configuration Interfaces ---
+input bool   InpHedgeMode            = false;           // Enable Bi Directional Dual Line Hedging Mode
+input color  InpMainLineColor        = clrGoldenrod;    // Primary Matrix Line Vector (Standard/BUY)
+input color  InpBEPLineColor         = clrDarkGray;     // Breakeven Horizon Vector (Standard/BUY)
+input color  InpSecondLineColorSell  = clrCrimson;      // Secondary Matrix Line Vector (SELL Channels)
+input color  InpBEPLineColorSell     = clrDarkGray;     // Secondary Breakeven Horizon Vector (SELL Channels)
+input ENUM_TEXT_POS  InpTextPosition = TEXT_POS_RIGHT;  // Dynamic HUD Anchor Position Matrix
+
+//+------------------------------------------------------------------+
+//| Global Variable                                                  |
+//+------------------------------------------------------------------+
+// --- Core System Global Identifiers & State Management ---
+string magicLineName      = "TK_Magic_Line";
+string magicLabelName     = "TK_Magic_Label";
+string bepLineName        = "TK_BEP_Line";
+string bepLabelName       = "TK_BEP_Label";
+
+// STATE DECLARATION : Dual Channel Hedging Object Registers
+string magicLineSellName  = "TK_Magic_Sell_Line";
+string magicLabelSellName = "TK_Magic_Sell_Label";
+string bepLineSellName    = "TK_BEP_Sell_Line";
+string bepLabelSellName   = "TK_BEP_Sell_Label";
+
+// Precision Calculation Buffers
+double globalBEP       = 0; // Cumulative Weighted Mean Entry Price (BUY Matrix)
+double globalLots      = 0; // Aggregated Volume Footprint (BUY Matrix)
+double globalBEPSell   = 0; // Cumulative Weighted Mean Entry Price (SELL Matrix)
+double globalLotsSell  = 0; // Aggregated Volume Footprint (SELL Matrix)
+
+// Debouncing Engine & State Management Variables
+uint lastTradeTime = 0;
+bool tradeSettled  = true;
+void CreateMagicLine();
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit() {
+   CreateMagicLine();
+   
+   // High-frequency 100ms asynchronous execution time allocation
+   EventSetMillisecondTimer(100);
+   
+   CalculateBEP();
+   UpdateMagicCalculation();
+   ChartRedraw();
+   
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason) {
+
+   // Resource management cleanup for safeguarding active structures
+   if(reason != REASON_PARAMETERS && reason != REASON_CHARTCHANGE) {
+      ObjectDelete(0, magicLineName);     ObjectDelete(0, magicLabelName);
+      ObjectDelete(0, bepLineName);       ObjectDelete(0, bepLabelName);
+      ObjectDelete(0, magicLineSellName); ObjectDelete(0, magicLabelSellName);
+      ObjectDelete(0, bepLineSellName);   ObjectDelete(0, bepLabelSellName);
+   }
+   else {
+      if(!InpHedgeMode) {
+         ObjectDelete(0, magicLineSellName); ObjectDelete(0, magicLabelSellName);
+         ObjectDelete(0, bepLineSellName);   ObjectDelete(0, bepLabelSellName);
+      }
+   }
+   EventKillTimer();
+   ChartRedraw();
+}
+
+//+------------------------------------------------------------------+
+//| Object Drag Interaction Router (Real-Time)                       |
+//+------------------------------------------------------------------+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam) {
+   if(id == CHARTEVENT_OBJECT_DRAG) {
+      if(sparam == magicLineName || (InpHedgeMode && sparam == magicLineSellName)) {
+         
+         double currentPrice = ObjectGetDouble(0, sparam, OBJPROP_PRICE);
+         datetime labelTime = 0;
+         ENUM_ANCHOR_POINT anchor = ANCHOR_RIGHT_LOWER;
+         
+         if(InpTextPosition == TEXT_POS_RIGHT) {
+            int chartWidth = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+            int subWindow = 0; double dummyPrice = 0;
+            
+         //--- UI/UX Pixel to Coordinate Interpolation for Right Margin Docking
+            if(!ChartXYToTimePrice(0, chartWidth - 8, 0, subWindow, labelTime, dummyPrice)) {
+               labelTime = TimeCurrent();
+            }
+            anchor = ANCHOR_RIGHT_LOWER;
+         } else {
+            int firstVisibleBar = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+            labelTime = iTime(_Symbol, _Period, firstVisibleBar);
+            if(labelTime == 0) labelTime = TimeCurrent();
+            anchor = ANCHOR_LEFT_LOWER;
+         }
+         
+         string targetLabel = (sparam == magicLineName) ? magicLabelName : magicLabelSellName;
+         ObjectMove(0, targetLabel, 0, labelTime, currentPrice);
+         ObjectSetInteger(0, targetLabel, OBJPROP_ANCHOR, anchor);
+  
+         //--- LATENCY CONTROL --- 
+         static uint lastExecution = 0;
+         if(GetTickCount() - lastExecution > 20) {   //Throttle computational load to 20ms cycles during manual manipulation
+            UpdateMagicCalculation();
+            lastExecution = GetTickCount();
+         }
+         ChartRedraw();
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Reactive Account & State Matrix Broadcaster                      |
+//+------------------------------------------------------------------+
+void OnTrade() {
+   lastTradeTime = GetTickCount();
+   tradeSettled = false; // Flag pipeline state as busy/processing
+}
+
+//+------------------------------------------------------------------+
+//| Account Status Synchronization & UI Refresh Cycle                |
+//+------------------------------------------------------------------+
+void OnTimer() {
+    
+    // Dynamic cool-down monitor preventing memory leakage during mass position termination
+    if(!tradeSettled && (GetTickCount() - lastTradeTime > 300)) {
+      CalculateBEP();            
+      UpdateMagicCalculation();  
+      ChartRedraw();
+      tradeSettled = true;       // Return pipeline to idle listening state
+   }
+   
+   // Dynamic Viewport Reflection Automated 
+   static int lastFirstBar = 0;
+   static int lastVisibleBars = 0;
+   int currentFirstBar = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+   int currentVisibleBars = (int)ChartGetInteger(0, CHART_VISIBLE_BARS);
+   
+   if(currentFirstBar != lastFirstBar || currentVisibleBars != lastVisibleBars) {
+      CalculateBEP();
+      UpdateMagicCalculation();
+      ChartRedraw();
+      
+      lastFirstBar = currentFirstBar;
+      lastVisibleBars = currentVisibleBars;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Matematichal BEP Enginee Computational Node                      |
+//+------------------------------------------------------------------+
+void CalculateBEP() {
+   double sumWeightedPriceBuy = 0;
+   double sumWeightedPriceSell = 0;
+   globalLots = 0;
+   globalLotsSell = 0;
+   
+   int totalPositions = PositionsTotal();
+   for(int i = totalPositions - 1; i >= 0; i--) {
+      ulong t = PositionGetTicket(i);
+      if(PositionSelectByTicket(t) && PositionGetString(POSITION_SYMBOL) == _Symbol) {
+         double vol = PositionGetDouble(POSITION_VOLUME);
+         double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+         long type = PositionGetInteger(POSITION_TYPE);
+         
+         if(!InpHedgeMode) {
+            sumWeightedPriceBuy += openPrice * vol;
+            globalLots += vol;
+         } 
+         else {
+            if(type == POSITION_TYPE_BUY) {
+               sumWeightedPriceBuy += openPrice * vol;
+               globalLots += vol;
+            } 
+         else if(type == POSITION_TYPE_SELL) {
+            sumWeightedPriceSell += openPrice * vol;
+               globalLotsSell += vol;
+            }
+         }
+      }
+   }
+   
+   datetime bepLabelTime = 0;
+   ENUM_ANCHOR_POINT bepAnchor = ANCHOR_LEFT_LOWER;
+   
+   if(InpTextPosition == TEXT_POS_RIGHT) {
+      int chartWidth = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+      int subWindow = 0; double dummyPrice = 0;
+      if(!ChartXYToTimePrice(0, chartWidth - 8, 0, subWindow, bepLabelTime, dummyPrice)) {
+         bepLabelTime = TimeCurrent();
+      }
+      bepAnchor = ANCHOR_RIGHT_LOWER;
+   } 
+   else {
+      int firstVisibleBar = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+      bepLabelTime = iTime(_Symbol, _Period, firstVisibleBar);
+      if(bepLabelTime == 0) bepLabelTime = TimeCurrent();
+      bepAnchor = ANCHOR_LEFT_LOWER;  
+   }
+   
+   //--- [GRAPHIC ENGINE]: Standard / BUY Matrix Rendering Node
+   if(globalLots > 0) {
+      globalBEP = sumWeightedPriceBuy / globalLots;
+      string labelText = (!InpHedgeMode) ? " BEP LINE (" : " BUY BEP LINE (";
+      
+      if(ObjectFind(0, bepLineName) < 0) {
+         ObjectCreate(0, bepLineName, OBJ_HLINE, 0, 0, globalBEP);
+         ObjectSetInteger(0, bepLineName, OBJPROP_COLOR, InpBEPLineColor);
+         ObjectSetInteger(0, bepLineName, OBJPROP_STYLE, STYLE_DASH);
+         ObjectSetInteger(0, bepLineName, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(0, bepLineName, OBJPROP_SELECTABLE, false);
+      } 
+      else {
+         ObjectSetDouble(0, bepLineName, OBJPROP_PRICE, globalBEP);
+      }
+      
+      if(ObjectFind(0, bepLabelName) < 0) {
+         ObjectCreate(0, bepLabelName, OBJ_TEXT, 0, 0, globalBEP);
+         ObjectSetInteger(0, bepLabelName, OBJPROP_COLOR, InpBEPLineColor);
+         ObjectSetInteger(0, bepLabelName, OBJPROP_FONTSIZE, 9);
+      }
+      ObjectMove(0, bepLabelName, 0, bepLabelTime, globalBEP);
+      ObjectSetInteger(0, bepLabelName, OBJPROP_ANCHOR, bepAnchor); // Dipaksa dinamis di luar block create
+      ObjectSetString(0, bepLabelName, OBJPROP_TEXT, labelText + DoubleToString(globalLots, 2) + " Lots)");
+   } 
+     else {
+      ObjectDelete(0, bepLineName);
+      ObjectDelete(0, bepLabelName);
+      globalBEP = 0;
+   }
+   
+   //--- [GRAPHIC ENGINE]: Secondary / SELL Channel Rendering Node
+   if(InpHedgeMode && globalLotsSell > 0) {
+      globalBEPSell = sumWeightedPriceSell / globalLotsSell;
+      if(ObjectFind(0, bepLineSellName) < 0) {
+         ObjectCreate(0, bepLineSellName, OBJ_HLINE, 0, 0, globalBEPSell);
+         ObjectSetInteger(0, bepLineSellName, OBJPROP_COLOR, InpBEPLineColorSell);
+         ObjectSetInteger(0, bepLineSellName, OBJPROP_STYLE, STYLE_DASH);
+         ObjectSetInteger(0, bepLineSellName, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(0, bepLineSellName, OBJPROP_SELECTABLE, false);
+      } 
+      else {
+         ObjectSetDouble(0, bepLineSellName, OBJPROP_PRICE, globalBEPSell);
+      }
+      
+      if(ObjectFind(0, bepLabelSellName) < 0) {
+         ObjectCreate(0, bepLabelSellName, OBJ_TEXT, 0, 0, globalBEPSell);
+         ObjectSetInteger(0, bepLabelSellName, OBJPROP_COLOR, InpBEPLineColorSell);
+         ObjectSetInteger(0, bepLabelSellName, OBJPROP_FONTSIZE, 9);
+      }
+      ObjectMove(0, bepLabelSellName, 0, bepLabelTime, globalBEPSell);
+      ObjectSetInteger(0, bepLabelSellName, OBJPROP_ANCHOR, bepAnchor); // Dipaksa dinamis di luar block create
+      ObjectSetString(0, bepLabelSellName, OBJPROP_TEXT, " SELL BEP LINE (" + DoubleToString(globalLotsSell, 2) + " Lots)");
+   } 
+   else {
+      ObjectDelete(0, bepLineSellName);
+      ObjectDelete(0, bepLabelSellName);
+      globalBEPSell = 0;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Multi-Channel Virtual HUD Router Matrix                          |
+//+------------------------------------------------------------------+
+void UpdateMagicCalculation() {
+   if(!InpHedgeMode) {
+      ProcessLinePnL(magicLineName, magicLabelName, -1, globalBEP, globalLots, "");
+      ObjectDelete(0, magicLineSellName);
+      ObjectDelete(0, magicLabelSellName);
+   } 
+   else {
+      ProcessLinePnL(magicLineName, magicLabelName, POSITION_TYPE_BUY, globalBEP, globalLots, "BUY");
+      ProcessLinePnL(magicLineSellName, magicLabelSellName, POSITION_TYPE_SELL, globalBEPSell, globalLotsSell, "SELL");
+   }
+}
+
+//+------------------------------------------------------------------+
+//| High Precision Allocation Pipeline & Mathematical Evaluator      |
+//+------------------------------------------------------------------+
+void ProcessLinePnL(string lnName, string lbName, int filterType, double targetBEP, double targetLots, string prefixMode) {
+   if(ObjectFind(0, lnName) < 0) return;
+   
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double balance   = AccountInfoDouble(ACCOUNT_BALANCE);
+   string currency  = AccountInfoString(ACCOUNT_CURRENCY);
+   double linePrice = ObjectGetDouble(0, lnName, OBJPROP_PRICE);
+   
+   double totalPnL  = 0;
+   int activePositions = 0;
+   int totalPositions = PositionsTotal();
+   
+   for(int i = totalPositions - 1; i >= 0; i--) {
+      ulong ticket = PositionGetTicket(i);
+      
+      if(PositionSelectByTicket(ticket) && PositionGetString(POSITION_SYMBOL) == _Symbol) {
+         long type = PositionGetInteger(POSITION_TYPE);
+         if(filterType != -1 && type != filterType) continue;
+         
+         activePositions++;
+         double openPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
+         double volume     = PositionGetDouble(POSITION_VOLUME);
+         double swap       = PositionGetDouble(POSITION_SWAP); 
+         
+         double commission = 0;
+         long pos_id       = PositionGetInteger(POSITION_IDENTIFIER);
+         
+         //--- [DATA INTEGRITY]: High-Precision Historical Commission Extraction Routine
+         if(HistorySelectByPosition(pos_id)) {
+            for(int j = 0; j < HistoryDealsTotal(); j++) {
+               commission += HistoryDealGetDouble(HistoryDealGetTicket(j), DEAL_COMMISSION);
+            }
+         }
+         
+         //--- [DATA INTEGRITY]: Comprehensive Virtual Floating PnL Algorithm Matrix
+         double priceDiff = (type == POSITION_TYPE_BUY) ? (linePrice - openPrice) : (openPrice - linePrice);
+         totalPnL += ((priceDiff / tickSize) * tickValue * volume) + swap + commission;
+      }
+   }
+   
+   double avgPointsDistance = 0;
+   if(targetLots > 0 && targetBEP > 0) {
+      avgPointsDistance = MathAbs(linePrice - targetBEP) / _Point;
+   }
+   
+   double roiPercentage = (balance != 0) ? (totalPnL / balance) * 100.0 : 0;
+   string statusTag = "STANDBY";
+   if(activePositions > 0) {
+      statusTag = (totalPnL >= 0) ? "PROFIT" : "LOSS";
+   }
+   
+   string prefixSign = (totalPnL > 0) ? "+" : "";
+   string textInformation = "";
+   
+   if(InpHedgeMode) {
+      textInformation = StringFormat("■ %s │ P&L: %s%s %s • ROI: %s%s%% • DIST: %s", 
+                                     prefixMode, 
+                                     prefixSign, DoubleToString(totalPnL, 2), currency,
+                                     prefixSign, DoubleToString(roiPercentage, 2),
+                                     DoubleToString(avgPointsDistance, 0));
+   } else {
+      textInformation = StringFormat("■ %s%s │ P&L: %s%s %s • ROI: %s%s%% • DIST: %s", 
+                                     prefixMode, statusTag, 
+                                     prefixSign, DoubleToString(totalPnL, 2), currency,
+                                     prefixSign, DoubleToString(roiPercentage, 2),
+                                     DoubleToString(avgPointsDistance, 0));
+   }
+   
+  datetime labelTime = 0;
+   ENUM_ANCHOR_POINT anchor = ANCHOR_RIGHT_LOWER;
+   
+   if(InpTextPosition == TEXT_POS_RIGHT) {
+      int chartWidth = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+      int subWindow = 0; double dummyPrice = 0;
+      if(!ChartXYToTimePrice(0, chartWidth - 8, 0, subWindow, labelTime, dummyPrice)) {
+         labelTime = TimeCurrent();
+      }
+      anchor = ANCHOR_RIGHT_LOWER;
+   } 
+   else {
+      int firstVisibleBar = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+      labelTime = iTime(_Symbol, _Period, firstVisibleBar);
+      if(labelTime == 0) labelTime = TimeCurrent();
+      anchor = ANCHOR_LEFT_LOWER;  
+   }
+   
+   ObjectMove(0, lbName, 0, labelTime, linePrice);
+   ObjectSetInteger(0, lbName, OBJPROP_ANCHOR, anchor);
+   ObjectSetString(0, lbName, OBJPROP_TEXT, textInformation);
+   
+   color uiColor = clrGray;
+   if(activePositions > 0) {
+      uiColor = (totalPnL >= 0) ? clrLimeGreen : clrCrimson;
+   }
+   ObjectSetInteger(0, lbName, OBJPROP_COLOR, uiColor);
+}
+
+//+------------------------------------------------------------------+
+//| Graphical Object Factories                                       |
+//+------------------------------------------------------------------+
+void CreateMagicLine() {
+   double currentBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   
+   if(ObjectFind(0, magicLineName) < 0) {
+      ObjectCreate(0, magicLineName, OBJ_HLINE, 0, 0, currentBid);
+      ObjectSetInteger(0, magicLineName, OBJPROP_COLOR, InpMainLineColor);
+      ObjectSetInteger(0, magicLineName, OBJPROP_STYLE, STYLE_SOLID); 
+      ObjectSetInteger(0, magicLineName, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, magicLineName, OBJPROP_SELECTABLE, true);
+      ObjectSetInteger(0, magicLineName, OBJPROP_SELECTED, false);
+   }
+   
+   if(ObjectFind(0, magicLabelName) < 0) {
+      ObjectCreate(0, magicLabelName, OBJ_TEXT, 0, 0, currentBid);
+      ObjectSetInteger(0, magicLabelName, OBJPROP_FONTSIZE, 9); 
+      ObjectSetString(0, magicLabelName, OBJPROP_FONT, "Segoe UI");
+      ObjectSetInteger(0, magicLabelName, OBJPROP_ANCHOR, ANCHOR_RIGHT_LOWER); 
+      ObjectSetInteger(0, magicLabelName, OBJPROP_SELECTABLE, false);
+   }
+   
+   if(InpHedgeMode) {
+      if(ObjectFind(0, magicLineSellName) < 0) {
+         double refPrice = ObjectGetDouble(0, magicLineName, OBJPROP_PRICE);
+         if(refPrice <= 0) refPrice = currentBid;
+         
+         double chartMax = ChartGetDouble(0, CHART_PRICE_MAX);
+         double chartMin = ChartGetDouble(0, CHART_PRICE_MIN);
+         int chartHeight = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+         
+         double pricePerPixel = 0;
+         if(chartHeight > 0) pricePerPixel = (chartMax - chartMin) / chartHeight;
+         double dynamicSellPrice = refPrice - (14 * pricePerPixel);
+         
+         ObjectCreate(0, magicLineSellName, OBJ_HLINE, 0, 0, dynamicSellPrice);
+         ObjectSetInteger(0, magicLineSellName, OBJPROP_COLOR, InpSecondLineColorSell);
+         ObjectSetInteger(0, magicLineSellName, OBJPROP_STYLE, STYLE_SOLID); 
+         ObjectSetInteger(0, magicLineSellName, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(0, magicLineSellName, OBJPROP_SELECTABLE, true);
+         ObjectSetInteger(0, magicLineSellName, OBJPROP_SELECTED, false);
+      }
+      if(ObjectFind(0, magicLabelSellName) < 0) {
+         double sellPrice = ObjectGetDouble(0, magicLineSellName, OBJPROP_PRICE);
+         ObjectCreate(0, magicLabelSellName, OBJ_TEXT, 0, 0, sellPrice);
+         ObjectSetInteger(0, magicLabelSellName, OBJPROP_FONTSIZE, 9); 
+         ObjectSetString(0, magicLabelSellName, OBJPROP_FONT, "Segoe UI");
+         ObjectSetInteger(0, magicLabelSellName, OBJPROP_ANCHOR, ANCHOR_RIGHT_LOWER); 
+         ObjectSetInteger(0, magicLabelSellName, OBJPROP_SELECTABLE, false);
+      }
+   }
+      else {
+        ObjectDelete(0, magicLineSellName);
+        ObjectDelete(0, magicLabelSellName);
+   }
+ }
