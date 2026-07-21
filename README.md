@@ -1,5 +1,5 @@
 # MQL5 Interactive Virtual PnL & BEP Calculator
-
+<img width="959" height="413" alt="image" src="https://github.com/user-attachments/assets/34789ef5-7091-45f0-b55d-70f18da11281" />
 An interactive MetaTrader 5 (MT5) utility designed to dynamically project floating PnL, ROI, and calculate precise volume-weighted Break Even Points (BEP) using interactive visual elements directly on the chart.
 
 ## 🚀 Key Features
